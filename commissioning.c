@@ -20,6 +20,16 @@ uint8 zclCommissioning_TaskId = 0;
     #define APP_TX_POWER TX_PWR_PLUS_4
 #endif
 
+/*
+ * Zigbee 3.0 trust center link key exchange. After joining, a Zigbee 3.0
+ * device requests its own unique link key from the trust center. FALSE keeps
+ * the legacy behaviour (default for compatibility): no exchange, which lets
+ * devices join through routers of coordinators built with TP2_LEGACY_ZC.
+ */
+#ifndef APP_TCLK_EXCHANGE
+    #define APP_TCLK_EXCHANGE FALSE
+#endif
+
 void zclCommissioning_Init(uint8 task_id) {
     zclCommissioning_TaskId = task_id;
 
@@ -28,9 +38,13 @@ void zclCommissioning_Init(uint8 task_id) {
 
     ZMacSetTransmitPower(APP_TX_POWER);
 
+#if APP_TCLK_EXCHANGE
+    requestNewTrustCenterLinkKey = TRUE;
+#else
     // this is important to allow connects throught routers
     // to make this work, coordinator should be compiled with this flag #define TP2_LEGACY_ZC
     requestNewTrustCenterLinkKey = FALSE;
+#endif
     bdb_StartCommissioning(BDB_COMMISSIONING_MODE_NWK_STEERING | BDB_COMMISSIONING_MODE_FINDING_BINDING);
 }
 
