@@ -1,5 +1,6 @@
 #include "ds18b20.h"
 #include "OnBoard.h"
+#include "hal_mcu.h"
 
 #define DS18B20_SKIP_ROM 0xCC
 #define DS18B20_CONVERT_T 0x44
@@ -16,28 +17,28 @@
 #define DS18B20_RESOLUTION DS18B20_TEMP_10_BIT
 #endif
 
-#ifndef DS18B20_RETRY_COUNT
-#define DS18B20_RETRY_COUNT 10
-#endif
+// 750ms is the 12-bit maximum, plus some overhead
+#define DS18B20_CONVERSION_TIMEOUT_MS 900
+#define DS18B20_POLL_INTERVAL_MS 10
 
-#define MAX_CONVERSION_TIME (750 * 1.2) // ms 750ms + some overhead
-
-#define DS18B20_RETRY_DELAY ((uint16) (MAX_CONVERSION_TIME / DS18B20_RETRY_COUNT))
+#define DS18B20_SCRATCHPAD_SIZE 9
+#define DS18B20_POWER_ON_VALUE 0x0550 // 85.0 degC, scratchpad content after power-up
 
 static void _delay_us(uint16);
 static void _delay_ms(uint16);
 static void ds18b20_send(uint8);
 static uint8 ds18b20_read(void);
-static void ds18b20_send_byte(int8);
+static void ds18b20_send_byte(uint8);
 static uint8 ds18b20_read_byte(void);
 static uint8 ds18b20_Reset(void);
 static void ds18b20_GroudPins(void);
 static void ds18b20_setResolution(uint8 resolution);
-static int16 ds18b20_convertTemperature(uint8 temp1, uint8 temp2, uint8 resolution);
+static uint8 ds18b20_crc8(const uint8 *data, uint8 len);
+static int16 ds18b20_convertTemperature(const uint8 *scratchpad);
+static int16 ds18b20_measure(void);
 
 static void _delay_us(uint16 microSecs) {
-    while (microSecs--)
-    {
+    while (microSecs--) {
         asm("NOP");
         asm("NOP");
         asm("NOP");
@@ -55,8 +56,16 @@ static void _delay_ms(uint16 milliSecs) {
     }
 }
 
+/*
+ * 1-Wire time slots are only tens of microseconds long. An interrupt (radio,
+ * sleep timer, ...) inside a slot stretches it and corrupts the bit, so every
+ * slot runs with interrupts disabled. The longest critical section is ~90us.
+ */
+
 // Sends one bit to bus
 static void ds18b20_send(uint8 bit) {
+    halIntState_t intState;
+    HAL_ENTER_CRITICAL_SECTION(intState);
     TSENS_SBIT = 1;
     TSENS_DIR |= TSENS_BV; // output
     TSENS_SBIT = 0;
@@ -65,37 +74,35 @@ static void ds18b20_send(uint8 bit) {
     else
         _delay_us(80);
     TSENS_SBIT = 1;
+    HAL_EXIT_CRITICAL_SECTION(intState);
     if (bit != 0)
         _delay_us(80);
     else
         _delay_us(2);
-    // TSENS_SBIT = 1;
 }
 
 // Reads one bit from bus
 static uint8 ds18b20_read(void) {
+    halIntState_t intState;
+    HAL_ENTER_CRITICAL_SECTION(intState);
     TSENS_SBIT = 1;
     TSENS_DIR |= TSENS_BV; // output
     TSENS_SBIT = 0;
     _delay_us(2);
-    // TSENS_SBIT = 1;
-    //_delay_us(15);
     TSENS_DIR &= ~TSENS_BV; // input
     _delay_us(5);
     uint8 i = TSENS_SBIT;
+    HAL_EXIT_CRITICAL_SECTION(intState);
     _delay_us(60);
     return i;
 }
 
 // Sends one byte to bus
-static void ds18b20_send_byte(int8 data) {
-    uint8 i, x;
+static void ds18b20_send_byte(uint8 data) {
+    uint8 i;
     for (i = 0; i < 8; i++) {
-        x = data >> i;
-        x &= 0x01;
-        ds18b20_send(x);
+        ds18b20_send((data >> i) & 0x01);
     }
-    //_delay_us(100);
 }
 
 // Reads one byte from bus
@@ -105,19 +112,21 @@ static uint8 ds18b20_read_byte(void) {
     for (i = 0; i < 8; i++) {
         if (ds18b20_read())
             data |= 0x01 << i;
-        //_delay_us(25);
     }
     return (data);
 }
 
-// Sends reset pulse
+// Sends reset pulse, returns 0 if a device answered with a presence pulse
 static uint8 ds18b20_Reset(void) {
+    halIntState_t intState;
     TSENS_DIR |= TSENS_BV; // output
     TSENS_SBIT = 0;
     _delay_us(500);
+    HAL_ENTER_CRITICAL_SECTION(intState);
     TSENS_DIR &= ~TSENS_BV; // input
     _delay_us(70);
     uint8 i = TSENS_SBIT;
+    HAL_EXIT_CRITICAL_SECTION(intState);
     _delay_us(200);
     TSENS_SBIT = 1;
     TSENS_DIR |= TSENS_BV; // output
@@ -126,7 +135,6 @@ static uint8 ds18b20_Reset(void) {
 }
 
 static void ds18b20_GroudPins(void) {
-    // TSENS_SBIT = 0;
     TSENS_DIR &= ~TSENS_BV; // input
 }
 
@@ -140,74 +148,93 @@ static void ds18b20_setResolution(uint8 resolution) {
     ds18b20_send_byte(resolution);
     ds18b20_Reset();
 }
-static int16 ds18b20_convertTemperature(uint8 temp1, uint8 temp2, uint8 resolution) {
-    float temperature = 0;
-    uint8 ignoreMask = 0;
-    switch (resolution) {
-    case DS18B20_TEMP_9_BIT:
-        ignoreMask = (BV(0) | BV(1) | BV(2));
-        break;
 
-    case DS18B20_TEMP_10_BIT:
-        ignoreMask = (BV(0) | BV(1));
-        break;
-
-    case DS18B20_TEMP_11_BIT:
-        ignoreMask = (BV(0));
-        break;
-
-    case DS18B20_TEMP_12_BIT:
-        ignoreMask = 0;
-        break;
-
-    default:
-        break;
+// Dallas/Maxim CRC-8 (polynomial x^8 + x^5 + x^4 + 1, reflected 0x8C)
+static uint8 ds18b20_crc8(const uint8 *data, uint8 len) {
+    uint8 crc = 0;
+    while (len--) {
+        uint8 inbyte = *data++;
+        uint8 i;
+        for (i = 8; i; i--) {
+            uint8 mix = (crc ^ inbyte) & 0x01;
+            crc >>= 1;
+            if (mix) {
+                crc ^= 0x8C;
+            }
+            inbyte >>= 1;
+        }
     }
-    temperature = (uint16)temp1 | (uint16)(ignoreMask ? temp2 & ignoreMask : temp2) << 8;
-    // neg. temp
-    if (temp2 & (BV(3))) {
-        temperature = temperature / 16.0 - 128.0;
-    }
-    // pos. temp
-    else {
-        temperature = temperature / 16.0;
-    }
-    return (int16)(temperature * 100);
+    return crc;
 }
 
-int16 readTemperature(void) {
+/*
+ * Scratchpad bytes 0/1 hold the temperature as a signed 16-bit value in
+ * 1/16 degC. In 9/10/11-bit mode the lowest 3/2/1 bits are undefined and
+ * must be cleared. The resolution actually used is read back from the
+ * configuration register (byte 4).
+ */
+static int16 ds18b20_convertTemperature(const uint8 *scratchpad) {
+    uint8 resolution = (scratchpad[4] >> 5) & 0x03; // 0 = 9 bit ... 3 = 12 bit
+    uint8 undefinedBits = (uint8)(0x07 >> resolution);
+    int16 raw = (int16)(((uint16)scratchpad[1] << 8) | (uint8)(scratchpad[0] & ~undefinedBits));
+    // 1/16 degC -> 1/100 degC
+    return (int16)(((int32)raw * 100) / 16);
+}
 
-    uint8 temp1, temp2, retry_count = DS18B20_RETRY_COUNT;
+static int16 ds18b20_measure(void) {
+    uint8 scratchpad[DS18B20_SCRATCHPAD_SIZE];
+    uint16 waited = 0;
+    uint8 i;
+
     ds18b20_setResolution(DS18B20_RESOLUTION);
-    ds18b20_Reset();
-
+    if (ds18b20_Reset() != 0) {
+        // no presence pulse, no sensor
+        return DS18B20_INVALID_TEMPERATURE;
+    }
     ds18b20_send_byte(DS18B20_SKIP_ROM);
     ds18b20_send_byte(DS18B20_CONVERT_T);
 
-    while (retry_count) {
-        _delay_ms(DS18B20_RETRY_DELAY);
-        ds18b20_Reset();
-        ds18b20_send_byte(DS18B20_SKIP_ROM);
-        ds18b20_send_byte(DS18B20_READ_SCRATCHPAD);
-        temp1 = ds18b20_read_byte();
-        temp2 = ds18b20_read_byte();
-        ds18b20_Reset();
-
-        if (temp1 == 0xff && temp2 == 0xff) {
-            // No sensor found.
-            ds18b20_GroudPins();
-            return 1;
+    // The sensor answers read slots with 0 while converting and 1 when done.
+    do {
+        _delay_ms(DS18B20_POLL_INTERVAL_MS);
+        waited += DS18B20_POLL_INTERVAL_MS;
+        if (ds18b20_read()) {
+            break;
         }
-        if (temp1 == 0x50 && temp2 == 0x05) {
-            // Power-up State, not ready yet
-            retry_count--;
-            continue;
-        }
-
-        ds18b20_GroudPins();
-        return ds18b20_convertTemperature(temp1, temp2, DS18B20_RESOLUTION);
+    } while (waited < DS18B20_CONVERSION_TIMEOUT_MS);
+    if (waited >= DS18B20_CONVERSION_TIMEOUT_MS) {
+        return DS18B20_INVALID_TEMPERATURE;
     }
 
+    ds18b20_Reset();
+    ds18b20_send_byte(DS18B20_SKIP_ROM);
+    ds18b20_send_byte(DS18B20_READ_SCRATCHPAD);
+    for (i = 0; i < DS18B20_SCRATCHPAD_SIZE; i++) {
+        scratchpad[i] = ds18b20_read_byte();
+    }
+    ds18b20_Reset();
+
+    // The 5 low bits of the configuration register always read as 1.
+    // This also rejects an all-zero scratchpad (bus stuck low), which has a valid CRC.
+    if ((scratchpad[4] & 0x1F) != 0x1F) {
+        return DS18B20_INVALID_TEMPERATURE;
+    }
+    if (ds18b20_crc8(scratchpad, DS18B20_SCRATCHPAD_SIZE - 1) != scratchpad[DS18B20_SCRATCHPAD_SIZE - 1]) {
+        return DS18B20_INVALID_TEMPERATURE;
+    }
+    if ((((uint16)scratchpad[1] << 8) | scratchpad[0]) == DS18B20_POWER_ON_VALUE) {
+        // Most likely the power-up value, the conversion did not run
+        return DS18B20_INVALID_TEMPERATURE;
+    }
+    return ds18b20_convertTemperature(scratchpad);
+}
+
+int16 readTemperature(void) {
+    int16 temperature = ds18b20_measure();
+    if (temperature == DS18B20_INVALID_TEMPERATURE) {
+        // one retry, e.g. after a CRC error or the power-up value
+        temperature = ds18b20_measure();
+    }
     ds18b20_GroudPins();
-    return 1;
+    return temperature;
 }

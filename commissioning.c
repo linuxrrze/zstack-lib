@@ -82,7 +82,9 @@ static void zclCommissioning_ProcessCommissioningStatus(bdbCommissioningModeMsg_
         LREPMaster("BDB_COMMISSIONING_PARENT_LOST\r\n");
         switch (bdbCommissioningModeMsg->bdbCommissioningStatus) {
         case BDB_COMMISSIONING_NETWORK_RESTORED:
-            zclCommissioning_ResetBackoffRetry();
+            // also schedules the poll rate clock-down, a key press while
+            // orphaned may have left the fast poll rate set
+            zclCommissioning_OnConnect();
             break;
 
         default:
@@ -187,7 +189,12 @@ void zclCommissioning_HandleKeys(uint8 portAndAction, uint8 keyCode) {
         }
 #endif
     }
-    #if defined(POWER_SAVING)
-        NLME_SetPollRate(1);
-    #endif
+#if defined(POWER_SAVING)
+    // Poll fast for a while so the device stays responsive after user interaction,
+    // then drop back to the low-power rate. Without the clock-down the fast rate
+    // would stay set until the next rejoin and the device would never sleep.
+    NLME_SetPollRate(1);
+    osal_start_timerEx(zclCommissioning_TaskId, APP_COMMISSIONING_CLOCK_DOWN_POLING_RATE_EVT,
+                       APP_COMMISSIONING_KEY_FAST_POLL_TIME);
+#endif
 }

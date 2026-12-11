@@ -12,8 +12,8 @@
 // https://docs.google.com/spreadsheets/d/1qrFdMTo0ZrqtlGUoafeB3hplhU3GzDnVWuUK4M9OgNo/edit?usp=sharing
 #define MULTI (float)0.443
 
-#define VOLTAGE_MIN 2.0
-#define VOLTAGE_MAX 3.3
+#define VOLTAGE_MIN 2000.0 // millivolts
+#define VOLTAGE_MAX 3300.0 // millivolts
 
 #ifndef ZCL_BATTERY_REPORT_INTERVAL
     #define ZCL_BATTERY_REPORT_INTERVAL ((uint32) 1800000) //30 minutes
